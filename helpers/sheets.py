@@ -9,7 +9,7 @@ import pandas as pd
 from typing import List, Dict, Optional, Tuple
 
 from helpers.calc import ahora_gt
-from helpers.estado_cuenta import COLS_MOV, normalizar_movs
+from helpers.estado_cuenta import COLS_MOV, normalizar_movs, consolidar_por_periodo
 
 
 SCOPES = [
@@ -253,13 +253,15 @@ def get_movs_tarjeta() -> pd.DataFrame:
             df[c] = ""
     df["fecha"] = df["fecha"].replace("", None)
     df["comercio"] = df["comercio"].fillna("").astype(str)
-    return normalizar_movs(df[COLS_MOV])
+    # Por si en la hoja quedaron dos versiones del mismo periodo (archivo parcial + estado cerrado)
+    return consolidar_por_periodo(normalizar_movs(df[COLS_MOV]))
 
 
 def add_movs_tarjeta(nuevos: pd.DataFrame) -> Tuple[int, int]:
     """
-    Agrega movimientos evitando duplicados (mismo corte + doc + valor + saldo).
-    Devuelve (insertados, ya_existían).
+    Integra movimientos nuevos. Cada periodo queda con UNA sola versión: la del archivo con más
+    movimientos (un estado cerrado reemplaza al archivo bajado a medio mes). Si algo cambia,
+    la hoja se reescribe completa (son pocas filas). Devuelve (filas_nuevas, filas_que_ya_existían).
     """
     if nuevos.empty:
         return 0, 0
@@ -267,29 +269,32 @@ def add_movs_tarjeta(nuevos: pd.DataFrame) -> Tuple[int, int]:
     nuevos = normalizar_movs(nuevos)
 
     def clave(df):
-        return (
+        if df.empty:
+            return set()
+        return set(
             df["periodo_corte"].dt.strftime("%Y-%m-%d") + "|" + df["doc"].astype(str) + "|"
             + df["valor"].round(2).astype(str) + "|" + df["saldo"].round(2).astype(str)
         )
 
-    ya = set(clave(actuales)) if not actuales.empty else set()
-    mask = ~clave(nuevos).isin(ya)
-    insertar = nuevos[mask]
-    if insertar.empty:
+    final = consolidar_por_periodo(normalizar_movs(pd.concat([actuales, nuevos], ignore_index=True)))
+    k_act, k_fin = clave(actuales), clave(final)
+    if k_fin == k_act:
         return 0, len(nuevos)
 
     stamp = ahora_gt().strftime("%Y-%m-%d %H:%M:%S")
-    filas = []
-    for _, r in insertar.iterrows():
+    filas = [HEADERS[SHEET_MOVS_TC]]
+    for _, r in final.iterrows():
         filas.append([
             r["periodo_corte"].strftime("%Y-%m-%d"),
             r["fecha"].strftime("%Y-%m-%d") if pd.notna(r["fecha"]) else "",
             r["tipo"], str(r["doc"]), r["comercio"], r["categoria"],
             round(float(r["valor"]), 2), round(float(r["saldo"]), 2), r["archivo"], stamp,
         ])
-    _ws(SHEET_MOVS_TC, crear=True).append_rows(filas, value_input_option="RAW")
+    ws = _ws(SHEET_MOVS_TC, crear=True)
+    ws.clear()
+    ws.update(filas, "A1", value_input_option="RAW")
     get_movs_tarjeta.clear()
-    return len(insertar), int((~mask).sum())
+    return len(k_fin - k_act), len(k_fin & clave(nuevos))
 
 
 def borrar_movs_tarjeta():
