@@ -198,6 +198,19 @@ def info_cuotas_fin(movs: pd.DataFrame) -> list:
     return out
 
 
+def totales_planes_fin(config: dict) -> dict:
+    """'000002:36, 000012:12' → {'000002': 36, '000012': 12}"""
+    out = {}
+    for parte in str(config.get("tc_fin_planes", "") or "").replace(";", ",").split(","):
+        if ":" in parte:
+            k, v = parte.split(":", 1)
+            try:
+                out[k.strip().zfill(6)] = int(float(v))
+            except ValueError:
+                pass
+    return out
+
+
 def cargos_recurrentes(movs: pd.DataFrame, categorias=("SEGURO", "COMISION")) -> dict:
     """Seguros/comisiones del último corte y si se repiten en los cortes anteriores."""
     if movs.empty:
@@ -225,19 +238,42 @@ def situacion_tarjeta(movs: pd.DataFrame, config: dict, pago_mensual: Optional[f
     if movs is None or movs.empty:
         return out
 
-    res = resumen_periodos(movs)
+    res_all = resumen_periodos(movs)
+    # Un periodo cuyo corte todavía no llega está ABIERTO: aún no tiene el interés ni las Visacuotas
+    # del corte. No se usa como "saldo al corte"; lo pagado en él cuenta como pago del próximo corte.
+    hoy = pd.Timestamp(hoy_gt())
+    abiertos = res_all[res_all["corte"] > hoy]
+    res = res_all[res_all["corte"] <= hoy].reset_index(drop=True)
+    if res.empty:
+        res, abiertos = res_all, res_all.iloc[0:0]
+    en_curso = None
+    if not abiertos.empty:
+        a = abiertos.iloc[-1]
+        en_curso = {"corte": a["corte"].date(), "pagado": float(a["PAGO"]),
+                    "saldo_hoy": float(a["saldo_final"]), "n_pagos": int(a["n_pagos"])}
+    pagado_mes1 = en_curso["pagado"] if en_curso else 0.0
     ult = res.iloc[-1]
     corte = ult["corte"].date()
     tasa = _num(config, "tasa_mensual_override") or tasa_efectiva_mensual(res) or _num(config, "tasa_mensual", 0.0396)
 
-    fin = info_cuotas_fin(movs)
+    movs_cerrados = movs[movs["periodo_corte"] <= hoy] if not abiertos.empty else movs
+    fin = info_cuotas_fin(movs_cerrados)
     cuota_fin = sum(f["monto"] for f in fin)
-    if cuotas_fin_restantes is None:
-        total_cuotas = _num(config, "tc_fin_total_cuotas")
-        if total_cuotas and fin and fin[0]["cuota_num"]:
-            cuotas_fin_restantes = max(0, int(total_cuotas) - max(f["cuota_num"] for f in fin))
+    # Total de cuotas por plan: Config "tc_fin_planes" = "000002:36, 000012:12"
+    totales = totales_planes_fin(config)
+    planes_fin = []
+    for f_ in fin:
+        total = totales.get(f_["plan"])
+        rest = (max(0, total - f_["cuota_num"]) if (total and f_["cuota_num"]) else None)
+        if cuotas_fin_restantes is not None and len(fin) == 1:
+            rest = cuotas_fin_restantes
+        f_["total"] = total
+        f_["restantes"] = rest
+        planes_fin.append((f_["monto"], rest))
+    if cuotas_fin_restantes is None and planes_fin and all(r is not None for _, r in planes_fin):
+        cuotas_fin_restantes = max(r for _, r in planes_fin)
 
-    recurrentes = cargos_recurrentes(movs)
+    recurrentes = cargos_recurrentes(movs_cerrados)
     if incluir_cargos_nuevos is None:
         cargos_mes = sum(v["monto"] for v in recurrentes.values() if v["recurrente"])
     else:
@@ -245,7 +281,7 @@ def situacion_tarjeta(movs: pd.DataFrame, config: dict, pago_mensual: Optional[f
 
     esc: Escenario = proyectar(
         saldo=float(ult["saldo_final"]), pago_mensual=pago, tasa=tasa, corte_actual=corte,
-        cuota_fin=cuota_fin, cuotas_fin_restantes=cuotas_fin_restantes, cargos_fijos_mes=cargos_mes,
+        cuota_fin=planes_fin or 0.0, cargos_fijos_mes=cargos_mes, pagado_mes1=pagado_mes1,
     )
 
     limite = _num(config, "tc_limite")
@@ -265,6 +301,9 @@ def situacion_tarjeta(movs: pd.DataFrame, config: dict, pago_mensual: Optional[f
         "saldo_mora": _num(config, "tc_saldo_mora", 0.0),
         "tasa": tasa,
         "cuota_fin": cuota_fin,
+        "planes_fin": planes_fin or [(0.0, None)],
+        "en_curso": en_curso,
+        "pagado_mes1": pagado_mes1,
         "cuotas_fin": fin,
         "cuotas_fin_restantes": cuotas_fin_restantes,
         "cargos_recurrentes": recurrentes,
