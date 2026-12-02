@@ -112,8 +112,7 @@ class Meta:
 
 def tabla_metas(saldo: float, tasa: float, corte: date, cuota_fin: float, cuotas_fin_rest: Optional[int],
                 cargos_mes: float, pago_actual: float, metas=(3, 4, 6, 9, 12),
-                pagado_mes1: float = 0.0) -> List[Meta]:
-    kw = {"pagado_mes1": pagado_mes1}
+                **kw) -> List[Meta]:
     ref = proyectar(saldo, pago_actual, tasa, corte, cuota_fin, cuotas_fin_rest, cargos_mes, **kw)
     out = []
     for n in metas:
