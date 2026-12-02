@@ -292,7 +292,26 @@ def estados_a_df(estados: Iterable[EstadoCuenta]) -> pd.DataFrame:
                 "archivo": ec.archivo,
             })
     df = pd.DataFrame(filas, columns=COLS_MOV)
-    return normalizar_movs(df)
+    return consolidar_por_periodo(normalizar_movs(df))
+
+
+def consolidar_por_periodo(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Cada archivo del banco es una FOTO COMPLETA de un periodo. Si el mismo periodo llega en
+    varios archivos (p. ej. uno bajado a medio mes y el estado ya cerrado), se queda SOLO el
+    archivo con más movimientos; si empatan, el último. Así un mismo pago nunca se cuenta dos veces
+    (el banco a veces registra el interés antes que el pago y cambia el saldo de la línea).
+    """
+    if df.empty or "archivo" not in df:
+        return df
+    df = df.copy()
+    df["_pos"] = range(len(df))
+    conteo = (df.groupby(["periodo_corte", "archivo"], sort=False)
+                .agg(n=("_pos", "size"), ult=("_pos", "max")).reset_index())
+    mejor = conteo.sort_values(["periodo_corte", "n", "ult"]).groupby("periodo_corte").tail(1)
+    clave = set(zip(mejor["periodo_corte"], mejor["archivo"]))
+    df = df[[ (p, a) in clave for p, a in zip(df["periodo_corte"], df["archivo"]) ]]
+    return df.sort_values(["periodo_corte", "_pos"]).drop(columns="_pos").reset_index(drop=True)
 
 
 def normalizar_movs(df: pd.DataFrame) -> pd.DataFrame:
@@ -381,28 +400,38 @@ def proyectar(
     pago_mensual: float,
     tasa: float,
     corte_actual: date,
-    cuota_fin: float = 0.0,
+    cuota_fin=0.0,
     cuotas_fin_restantes: Optional[int] = None,
     cargos_fijos_mes: float = 0.0,
     pagos_extra: Optional[dict] = None,
     max_meses: int = 120,
+    pagado_mes1: float = 0.0,
 ) -> Escenario:
     """
     Simula corte a corte, con la misma mecánica que muestra el banco:
       saldo_corte_siguiente = saldo + interés(tasa·saldo) − pago + cuota_fin + cargos_fijos
     `cuotas_fin_restantes=None` asume que la cuota de extrafinanciamiento sigue mientras haya deuda.
     `pagos_extra` = {n_mes: monto} para abonos extraordinarios (bono, aguinaldo...).
+    `cuota_fin` también acepta una lista de planes [(monto, cuotas_restantes|None), ...]
+    para cuando hay varias Visacuotas a la vez, cada una con su propio fin.
     """
     pagos_extra = pagos_extra or {}
+    if isinstance(cuota_fin, (list, tuple)):
+        planes = [(float(m), r) for m, r in cuota_fin]
+    else:
+        planes = [(float(cuota_fin or 0.0), cuotas_fin_restantes)]
     dia = corte_actual.day
     filas, s, f = [], float(saldo), corte_actual
     tot_pag = tot_int = tot_fin = 0.0
     for n in range(1, max_meses + 1):
         f = _sumar_mes(f, dia)
         interes = round(s * tasa, 2)
-        fin = cuota_fin if (cuotas_fin_restantes is None or n <= cuotas_fin_restantes) else 0.0
+        fin = round(sum(m for m, r in planes if r is None or n <= r), 2)
         deuda = s + interes + fin + cargos_fijos_mes
-        pago = min(pago_mensual + pagos_extra.get(n, 0.0), deuda)
+        pago = pago_mensual + pagos_extra.get(n, 0.0)
+        if n == 1:
+            pago = max(pago, pagado_mes1)   # lo ya pagado en el ciclo abierto cuenta para este corte
+        pago = min(pago, deuda)
         s_nuevo = round(deuda - pago, 2)
         filas.append({
             "mes": n, "corte": f, "saldo_inicial": round(s, 2), "interes": interes,
@@ -421,13 +450,13 @@ def proyectar(
 
 
 def pago_para_liquidar_en(saldo, meses, tasa, corte_actual, cuota_fin=0.0, cuotas_fin_restantes=None,
-                          cargos_fijos_mes=0.0) -> float:
+                          cargos_fijos_mes=0.0, pagado_mes1: float = 0.0) -> float:
     """Pago mensual fijo mínimo para quedar en cero en `meses` cortes (búsqueda binaria)."""
     lo, hi = 0.0, saldo * 2 + 10_000
     for _ in range(60):
         mid = (lo + hi) / 2
         e = proyectar(saldo, mid, tasa, corte_actual, cuota_fin, cuotas_fin_restantes, cargos_fijos_mes,
-                      max_meses=meses)
+                      max_meses=meses, pagado_mes1=pagado_mes1)
         if e.liquidado and e.meses <= meses:
             hi = mid
         else:
