@@ -395,6 +395,91 @@ class Escenario:
     tabla: pd.DataFrame
 
 
+# ============ MODELO DIARIO (calibrado con los cortes reales) ============
+
+def saldos_diarios(movs: pd.DataFrame, resumen: pd.DataFrame) -> dict:
+    """
+    {corte: Series(saldo por día)} para cada ciclo cerrado: del día siguiente al corte anterior
+    hasta el día del corte (inclusive), aplicando cada movimiento en su fecha.
+    El interés del propio ciclo NO entra (el banco lo carga al cerrar).
+    """
+    out = {}
+    cortes = list(resumen["corte"])
+    for i, c in enumerate(cortes):
+        ini = (cortes[i - 1] if i > 0 else c - pd.DateOffset(months=1)) + pd.Timedelta(days=1)
+        g = movs[(movs["periodo_corte"] == c) & movs["fecha"].notna()]
+        por_dia = g.groupby("fecha")["valor"].sum()
+        dias = pd.date_range(ini, c)
+        saldo0 = float(resumen.iloc[i]["saldo_inicial"])
+        out[c] = saldo0 + por_dia.reindex(dias, fill_value=0.0).cumsum()
+    return out
+
+
+def calibrar_tasa_diaria(movs: pd.DataFrame, resumen: pd.DataFrame, ultimos: int = 6):
+    """
+    Tasa diaria que usa el banco: interés (con IVA) ÷ suma de saldos diarios del ciclo.
+    Devuelve (tasa_diaria, tabla de precisión por corte). Usa la mediana de los últimos N cortes.
+    """
+    sd = saldos_diarios(movs, resumen)
+    filas = []
+    for _, r in resumen.iterrows():
+        serie = sd.get(r["corte"])
+        interes = float(r["INTERES"] + r["IVA"])
+        if serie is None or interes <= 0:
+            continue
+        filas.append({"corte": r["corte"], "dias": len(serie), "saldo_promedio": float(serie.mean()),
+                      "suma_saldos": float(serie.sum()), "interes_real": interes,
+                      "tasa_diaria": interes / float(serie.sum())})
+    t = pd.DataFrame(filas)
+    if t.empty:
+        return None, t
+    tasa = float(t.tail(ultimos)["tasa_diaria"].median())
+    t["interes_modelo"] = (t["suma_saldos"] * tasa).round(2)
+    t["error"] = (t["interes_modelo"] - t["interes_real"]).round(2)
+    t["error_pct"] = t["error"] / t["interes_real"]
+    return tasa, t
+
+
+def cargos_anuales_detectados(movs: pd.DataFrame, meses: int = 12) -> list:
+    """
+    Cargos que en los últimos 12 cortes aparecieron UNA sola vez (anualidad, seguros, comisiones):
+    se proyectan una vez al año en la misma fecha. [(mes, dia, monto, nombre)]
+    """
+    if movs.empty:
+        return []
+    cortes = sorted(movs["periodo_corte"].dropna().unique())[-meses:]
+    m = movs[movs["periodo_corte"].isin(cortes) & movs["categoria"].isin(["CUOTA_ANUAL", "SEGURO", "COMISION"])
+             & movs["fecha"].notna()]
+    out = []
+    for nombre, g in m.groupby("comercio"):
+        if len(g) == 1:
+            f = g.iloc[0]["fecha"]
+            out.append((int(f.month), int(f.day), float(g.iloc[0]["valor"]), nombre))
+    return out
+
+
+def _fecha_en_ciclo(dia_pago: int, ini_excl: date, fin_incl: date) -> date:
+    """Fecha del día `dia_pago` dentro del ciclo (ini_excl, fin_incl]."""
+    for y, mth in [(ini_excl.year, ini_excl.month), (fin_incl.year, fin_incl.month)]:
+        d = _dia_en_mes(y, mth, dia_pago)
+        if ini_excl < d <= fin_incl:
+            return d
+    return fin_incl
+
+
+def _ciclo_diario(s0, ini_excl, fin_incl, eventos, tasa_diaria):
+    """Saldo final del ciclo e interés diario. eventos = [(fecha, valor)] (+cargo, −pago)."""
+    dias = pd.date_range(ini_excl + timedelta(days=1), fin_incl)
+    por_dia = {}
+    for d, v in eventos:
+        por_dia[pd.Timestamp(d)] = por_dia.get(pd.Timestamp(d), 0.0) + v
+    bal, suma = s0, 0.0
+    for d in dias:
+        bal += por_dia.get(d, 0.0)
+        suma += max(bal, 0.0)
+    return bal, round(suma * tasa_diaria, 2)
+
+
 def proyectar(
     saldo: float,
     pago_mensual: float,
@@ -406,14 +491,24 @@ def proyectar(
     pagos_extra: Optional[dict] = None,
     max_meses: int = 120,
     pagado_mes1: float = 0.0,
+    interes_mes1: Optional[float] = None,
+    tasa_diaria: Optional[float] = None,
+    dia_pago: int = 30,
+    eventos_abiertos: Optional[list] = None,
+    pagos_programados: Optional[list] = None,
+    cargos_anuales: Optional[list] = None,
+    hoy: Optional[date] = None,
 ) -> Escenario:
     """
-    Simula corte a corte, con la misma mecánica que muestra el banco:
-      saldo_corte_siguiente = saldo + interés(tasa·saldo) − pago + cuota_fin + cargos_fijos
-    `cuotas_fin_restantes=None` asume que la cuota de extrafinanciamiento sigue mientras haya deuda.
-    `pagos_extra` = {n_mes: monto} para abonos extraordinarios (bono, aguinaldo...).
-    `cuota_fin` también acepta una lista de planes [(monto, cuotas_restantes|None), ...]
-    para cuando hay varias Visacuotas a la vez, cada una con su propio fin.
+    Simula corte a corte.
+    • Con `tasa_diaria` (modo exacto): interés = tasa_diaria × suma de saldos de cada día del ciclo,
+      igual que el banco. Cada pago cae en su fecha: los ya hechos en el ciclo abierto
+      (`eventos_abiertos`), los `pagos_programados` [(fecha, monto)] y, en los ciclos sin pagos
+      programados, el pago mensual el día `dia_pago`. Visacuotas el día del corte; cargos anuales
+      en su fecha.
+    • Sin `tasa_diaria`: modelo simple mensual (interés = tasa × saldo inicial).
+    `cuota_fin` acepta una lista de planes [(monto, cuotas_restantes|None), ...].
+    `pagos_extra` = {n_ciclo: monto} abonos extra (van el día de pago de ese ciclo).
     """
     pagos_extra = pagos_extra or {}
     if isinstance(cuota_fin, (list, tuple)):
@@ -423,42 +518,100 @@ def proyectar(
     dia = corte_actual.day
     filas, s, f = [], float(saldo), corte_actual
     tot_pag = tot_int = tot_fin = 0.0
+    hoy = hoy or date.today()
+    prog = sorted((pd.Timestamp(d).date(), float(m)) for d, m in (pagos_programados or []))
+    abiertos = [(pd.Timestamp(d).date(), float(v)) for d, v in (eventos_abiertos or [])]
+
     for n in range(1, max_meses + 1):
-        f = _sumar_mes(f, dia)
-        interes = round(s * tasa, 2)
+        f_prev, f = f, _sumar_mes(f, dia)
         fin = round(sum(m for m, r in planes if r is None or n <= r), 2)
-        deuda = s + interes + fin + cargos_fijos_mes
-        pago = pago_mensual + pagos_extra.get(n, 0.0)
-        if n == 1:
-            pago = max(pago, pagado_mes1)   # lo ya pagado en el ciclo abierto cuenta para este corte
-        pago = min(pago, deuda)
-        s_nuevo = round(deuda - pago, 2)
+
+        if tasa_diaria is None:
+            # ---------- modelo simple ----------
+            interes = round(interes_mes1, 2) if (n == 1 and interes_mes1 is not None) else round(s * tasa, 2)
+            cargos = cargos_fijos_mes
+            deuda = s + interes + fin + cargos
+            pago = pago_mensual + pagos_extra.get(n, 0.0)
+            if n == 1:
+                pago = max(pago, pagado_mes1)
+            pago = min(pago, deuda)
+            s_nuevo = round(deuda - pago, 2)
+        else:
+            # ---------- modelo diario exacto ----------
+            eventos = []
+            if n == 1:
+                eventos += abiertos
+            ya_pagado = -sum(v for _, v in eventos if v < 0)
+            prog_c = [(d, m) for d, m in prog if f_prev < d <= f and (n > 1 or d > hoy)]
+            eventos += [(d, -m) for d, m in prog_c]
+            f_reg = _fecha_en_ciclo(dia_pago, f_prev, f)
+            if n == 1 and f_reg <= hoy:
+                f_reg = min(hoy + timedelta(days=1), f)
+            if not prog_c:
+                falta = pago_mensual - ya_pagado
+                if falta > 0.005:
+                    eventos.append((f_reg, -falta))
+            if pagos_extra.get(n):
+                eventos.append((f_reg, -float(pagos_extra[n])))
+            cargos = cargos_fijos_mes
+            for (mm, dd, monto, _nombre) in (cargos_anuales or []):
+                for y in sorted({f_prev.year, f.year}):
+                    fc = _dia_en_mes(y, mm, dd)
+                    if f_prev < fc <= f:
+                        eventos.append((fc, monto)); cargos += monto
+            if cargos_fijos_mes:
+                eventos.append((f, cargos_fijos_mes))
+            if fin:
+                eventos.append((f, fin))
+            bal, interes = _ciclo_diario(s, f_prev, f, eventos, tasa_diaria)
+            if n == 1 and interes_mes1 is not None:
+                interes = round(interes_mes1, 2)
+            s_nuevo = round(bal + interes, 2)
+            # Si sobra pago, el último pago del ciclo se reduce a lo justo
+            for _ in range(4):
+                if s_nuevo >= -0.005:
+                    break
+                pagos_idx = [i for i, (d, v) in enumerate(eventos) if v < 0]
+                if not pagos_idx:
+                    break
+                idx = max(pagos_idx, key=lambda i: eventos[i][0])
+                d, v = eventos[idx]
+                eventos[idx] = (d, min(0.0, v - s_nuevo))
+                bal, interes = _ciclo_diario(s, f_prev, f, eventos, tasa_diaria)
+                if n == 1 and interes_mes1 is not None:
+                    interes = round(interes_mes1, 2)
+                s_nuevo = round(bal + interes, 2)
+            if abs(s_nuevo) < 0.05:
+                s_nuevo = 0.0
+            pago = round(-sum(v for _, v in eventos if v < 0), 2)
+
         filas.append({
-            "mes": n, "corte": f, "saldo_inicial": round(s, 2), "interes": interes,
-            "cuota_fin": fin, "cargos": cargos_fijos_mes, "pago": round(pago, 2),
-            "a_capital": round(pago - interes - fin - cargos_fijos_mes, 2), "saldo_final": s_nuevo,
+            "mes": n, "corte": f, "saldo_inicial": round(s, 2), "interes": round(interes, 2),
+            "cuota_fin": fin, "cargos": round(cargos, 2), "pago": round(pago, 2),
+            "a_capital": round(pago - interes - fin - cargos, 2), "saldo_final": s_nuevo,
         })
         tot_pag += pago; tot_int += interes; tot_fin += fin
         s = s_nuevo
         if s <= 0.005:
             return Escenario(pago_mensual, n, True, f, round(tot_pag, 2), round(tot_int, 2),
                              round(tot_fin, 2), pd.DataFrame(filas))
-        if pago <= interes + fin + cargos_fijos_mes and n > 3:
+        if pago <= interes + fin + cargos and n > 3:
             break  # el pago no alcanza ni para los cargos: nunca se liquida
     return Escenario(pago_mensual, len(filas), False, None, round(tot_pag, 2), round(tot_int, 2),
                      round(tot_fin, 2), pd.DataFrame(filas))
 
 
 def pago_para_liquidar_en(saldo, meses, tasa, corte_actual, cuota_fin=0.0, cuotas_fin_restantes=None,
-                          cargos_fijos_mes=0.0, pagado_mes1: float = 0.0) -> float:
+                          cargos_fijos_mes=0.0, **kw) -> float:
     """Pago mensual fijo mínimo para quedar en cero en `meses` cortes (búsqueda binaria)."""
     lo, hi = 0.0, saldo * 2 + 10_000
-    for _ in range(60):
+    for _ in range(45):
         mid = (lo + hi) / 2
         e = proyectar(saldo, mid, tasa, corte_actual, cuota_fin, cuotas_fin_restantes, cargos_fijos_mes,
-                      max_meses=meses, pagado_mes1=pagado_mes1)
+                      max_meses=meses, **kw)
         if e.liquidado and e.meses <= meses:
             hi = mid
         else:
             lo = mid
     return round(hi + 0.005, 2)
+
