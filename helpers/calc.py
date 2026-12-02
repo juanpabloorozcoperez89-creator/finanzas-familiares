@@ -10,6 +10,7 @@ import pandas as pd
 
 from helpers.estado_cuenta import (
     resumen_periodos, tasa_efectiva_mensual, proyectar, Escenario,
+    calibrar_tasa_diaria, cargos_anuales_detectados,
 )
 
 TZ = ZoneInfo("America/Guatemala")
@@ -198,6 +199,19 @@ def info_cuotas_fin(movs: pd.DataFrame) -> list:
     return out
 
 
+def pagos_programados_cfg(config: dict) -> list:
+    """'2026-12-15:5500, 2027-01-02:5500' → [(date, 5500.0), ...] ordenados."""
+    out = []
+    for parte in str(config.get("tc_pagos_programados", "") or "").replace(";", ",").split(","):
+        if ":" in parte:
+            f, m = parte.split(":", 1)
+            try:
+                out.append((pd.to_datetime(f.strip()).date(), float(m.strip().replace("Q", "").replace(",", ""))))
+            except (ValueError, TypeError):
+                pass
+    return sorted(out)
+
+
 def totales_planes_fin(config: dict) -> dict:
     """'000002:36, 000012:12' → {'000002': 36, '000012': 12}"""
     out = {}
@@ -252,11 +266,19 @@ def situacion_tarjeta(movs: pd.DataFrame, config: dict, pago_mensual: Optional[f
         en_curso = {"corte": a["corte"].date(), "pagado": float(a["PAGO"]),
                     "saldo_hoy": float(a["saldo_final"]), "n_pagos": int(a["n_pagos"])}
     pagado_mes1 = en_curso["pagado"] if en_curso else 0.0
+    # Interés forzado a mano para el corte en curso (opcional; normalmente NO hace falta)
+    interes_mes1 = None
+    if en_curso and str(config.get("tc_interes_forzado_corte", "")).strip() == en_curso["corte"].isoformat():
+        interes_mes1 = _num(config, "tc_interes_forzado")
     ult = res.iloc[-1]
     corte = ult["corte"].date()
-    tasa = _num(config, "tasa_mensual_override") or tasa_efectiva_mensual(res) or _num(config, "tasa_mensual", 0.0396)
-
     movs_cerrados = movs[movs["periodo_corte"] <= hoy] if not abiertos.empty else movs
+
+    # Tasa DIARIA calibrada con tus cortes: interés ÷ suma de saldos de cada día del ciclo
+    tasa_diaria, precision = calibrar_tasa_diaria(movs_cerrados, res)
+    if _num(config, "tasa_mensual_override"):
+        tasa_diaria = _num(config, "tasa_mensual_override") * 12 / 365
+    tasa = (tasa_diaria * 365 / 12) if tasa_diaria else (tasa_efectiva_mensual(res) or 0.0396)
     fin = info_cuotas_fin(movs_cerrados)
     cuota_fin = sum(f["monto"] for f in fin)
     # Total de cuotas por plan: Config "tc_fin_planes" = "000002:36, 000012:12"
@@ -279,11 +301,28 @@ def situacion_tarjeta(movs: pd.DataFrame, config: dict, pago_mensual: Optional[f
     else:
         cargos_mes = sum(v["monto"] for v in recurrentes.values() if v["recurrente"] or incluir_cargos_nuevos)
 
+    # Todo lo que hace la proyección exacta (va a cada simulación de las páginas)
+    eventos_abiertos = []
+    if en_curso:
+        ab = movs[(movs["periodo_corte"] == pd.Timestamp(en_curso["corte"])) & movs["fecha"].notna()]
+        eventos_abiertos = [(r_["fecha"].date(), float(r_["valor"])) for _, r_ in ab.iterrows()]
+    dia_pago = int(_num(config, "tc_dia_pago", 30) or 30)
+    programados = pagos_programados_cfg(config)
+    anuales = cargos_anuales_detectados(movs_cerrados)
+    kw = {"pagado_mes1": pagado_mes1, "interes_mes1": interes_mes1, "tasa_diaria": tasa_diaria,
+          "dia_pago": dia_pago, "eventos_abiertos": eventos_abiertos,
+          "pagos_programados": [p_ for p_ in programados if p_[0] > hoy_gt()],
+          "cargos_anuales": anuales, "hoy": hoy_gt()}
+
     esc: Escenario = proyectar(
         saldo=float(ult["saldo_final"]), pago_mensual=pago, tasa=tasa, corte_actual=corte,
-        cuota_fin=planes_fin or 0.0, cargos_fijos_mes=cargos_mes, pagado_mes1=pagado_mes1,
+        cuota_fin=planes_fin or 0.0, cargos_fijos_mes=cargos_mes, **kw,
     )
 
+    if en_curso is not None and not esc.tabla.empty:
+        en_curso["corte_estimado"] = float(esc.tabla.iloc[0]["saldo_final"])
+        en_curso["interes_estimado"] = float(esc.tabla.iloc[0]["interes"])
+        en_curso["interes_forzado"] = interes_mes1 is not None
     limite = _num(config, "tc_limite")
     pico = float(res["saldo_inicial"].max())
     out.update({
@@ -304,12 +343,20 @@ def situacion_tarjeta(movs: pd.DataFrame, config: dict, pago_mensual: Optional[f
         "planes_fin": planes_fin or [(0.0, None)],
         "en_curso": en_curso,
         "pagado_mes1": pagado_mes1,
+        "kw_mes1": kw,
+        "tasa_diaria": tasa_diaria,
+        "precision": precision,
+        "dia_pago": dia_pago,
+        "pagos_programados": programados,
+        "cargos_anuales": anuales,
         "cuotas_fin": fin,
         "cuotas_fin_restantes": cuotas_fin_restantes,
         "cargos_recurrentes": recurrentes,
         "cargos_mes_proyectados": cargos_mes,
         "proyeccion": esc,
-        "avance": (pico - float(ult["saldo_final"])) / pico if pico else 0.0,
+        # Saldo "vista": el de HOY si hay pagos en el ciclo abierto; si no, el del último corte
+        "saldo_hoy": en_curso["saldo_hoy"] if en_curso else float(ult["saldo_final"]),
+        "avance": (pico - (en_curso["saldo_hoy"] if en_curso else float(ult["saldo_final"]))) / pico if pico else 0.0,
         "ultimo": ult.to_dict(),
     })
     return out
@@ -365,6 +412,8 @@ def hallazgos(sit: dict) -> list:
                         "Apareció por primera vez en el último corte. Si se repite cada mes, suma a la deuda; "
                         "confirmá con el banco si podés cancelarlo."))
 
-    out.append(("info", f"Tasa efectiva observada: {sit['tasa']:.2%} mensual (≈ {sit['tasa'] * 12:.1%} anual)",
-                "Calculada como (interés + IVA) ÷ saldo inicial de cada corte; mediana de los últimos 4."))
+    if sit.get("tasa_diaria"):
+        out.append(("info", f"Tasa real del banco: {sit['tasa_diaria']:.4%} diaria ≈ {sit['tasa_diaria'] * 365:.1%} anual (con IVA)",
+                    "Calibrada con tus cortes: interés cobrado ÷ suma de los saldos de cada día del ciclo. "
+                    "Por eso pagar antes en el mes baja el interés."))
     return out
