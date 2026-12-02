@@ -116,8 +116,13 @@ sit = situacion_tarjeta(movs, config, pago_mensual=pago_cfg)
 
 if sit["hay_datos"]:
     e = sit["proyeccion"]
-    saldo_card = sit["saldo"]
-    sub_saldo = f"Saldo real del banco · corte {fecha_larga(sit['corte'])}"
+    if sit.get("en_curso"):
+        saldo_card = sit["saldo_hoy"]
+        sub_saldo = (f"Saldo hoy, con tus pagos ya aplicados · próximo corte {fecha_larga(sit['en_curso']['corte'])} "
+                     f"≈ {fmt_q(sit['en_curso'].get('corte_estimado'))}")
+    else:
+        saldo_card = sit["saldo"]
+        sub_saldo = f"Saldo real del banco · corte {fecha_larga(sit['corte'])}"
     avance = max(0.0, min(100.0, sit["avance"] * 100))
     avance_lbl = f"desde el máximo de {fmt_q_short(sit['pico'])}"
     izq = (f"Pago mínimo {fmt_q(sit.get('pago_minimo'))} · vence {fecha_larga(sit['fecha_pago'])}"
