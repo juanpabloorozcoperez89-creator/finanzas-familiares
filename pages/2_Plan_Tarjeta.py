@@ -76,7 +76,10 @@ if not sit["hay_datos"]:
 
 res = sit["resumen"]
 saldo, tasa, corte = sit["saldo"], sit["tasa"], sit["corte"]
-cuota_fin, fin_rest = sit["cuota_fin"], sit.get("cuotas_fin_restantes")
+cuota_fin = sit["cuota_fin"]            # total de Visacuotas de este mes (para el "pago para no crecer")
+planes = sit["planes_fin"]              # [(monto, cuotas_restantes), ...] cada Visacuota con su propio fin
+fin_rest = None
+pag1 = sit.get("pagado_mes1", 0.0)       # ya pagado en el ciclo abierto (cuenta para el próximo corte)
 cargos_mes = sit["cargos_mes_proyectados"]
 equilibrio = pago_equilibrio(saldo, tasa, cuota_fin, cargos_mes)
 
@@ -98,7 +101,7 @@ prev = res.iloc[-2]["saldo_final"] if len(res) > 1 else res.iloc[-1]["saldo_inic
 delta_mes = saldo - prev
 pico = sit["pico"]
 avance = max(0.0, min(1.0, (pico - saldo) / pico)) if pico else 0
-e_actual = proyectar(saldo, pago_cfg, tasa, corte, cuota_fin, fin_rest, cargos_mes)
+e_actual = proyectar(saldo, pago_cfg, tasa, corte, planes, fin_rest, cargos_mes, pagado_mes1=pag1)
 ultimo_pago_txt = (mes_corto(pd.Timestamp(e_actual.fecha_liquidacion) - pd.DateOffset(months=1))
                    if e_actual.liquidado else "nunca")
 pmin = sit.get("pago_minimo")
@@ -152,6 +155,13 @@ if (sit.get("saldo_mora") or 0) > 0:
     alert("danger", f"Tenés {fmt_q(sit['saldo_mora'])} en mora",
           f"Pagalo antes del {fpago}. Si no, el banco cobra interés moratorio y Q168 de gestión de cobro.")
 
+if sit.get("en_curso"):
+    ec_ = sit["en_curso"]
+    spacer(0.8)
+    alert("ok", f"Ciclo en curso (corte {fecha_larga(ec_['corte'])}): ya pagaste {fmt_q(ec_['pagado'])}",
+          f"Saldo hoy en el banco: <b>{fmt_q(ec_['saldo_hoy'])}</b>. Ese pago ya está incluido en la proyección "
+          f"del próximo corte; el interés y las Visacuotas se suman el día del corte.")
+
 spacer(2.5)
 
 
@@ -174,8 +184,8 @@ with st.container(border=True):
             format_func=lambda n: mes_corto(pd.Timestamp(corte) + pd.DateOffset(months=n - 1)),
         )
 
-    e_sim = proyectar(saldo, pago_sim, tasa, corte, cuota_fin, fin_rest, cargos_mes,
-                      pagos_extra={mes_extra: extra} if extra else None)
+    e_sim = proyectar(saldo, pago_sim, tasa, corte, planes, fin_rest, cargos_mes,
+                      pagos_extra={mes_extra: extra} if extra else None, pagado_mes1=pag1)
     tl = linea_tiempo(res, e_sim)
 
     if pago_sim <= equilibrio:
@@ -381,7 +391,7 @@ render_html(f"""
   </div>
 </div>""")
 
-metas = tabla_metas(saldo, tasa, corte, cuota_fin, fin_rest, cargos_mes, pago_cfg)
+metas = tabla_metas(saldo, tasa, corte, planes, fin_rest, cargos_mes, pago_cfg, pagado_mes1=pag1)
 cols = st.columns(len(metas))
 for col, m in zip(cols, metas):
     with col:
@@ -410,8 +420,8 @@ with st.container(border=True):
         opciones = [pd.Timestamp(corte) + pd.DateOffset(months=n) for n in range(0, 24)]
         meta_fecha = st.selectbox("Quiero hacer mi último pago en…", opciones, index=5, format_func=mes_corto)
     n_pagos = opciones.index(meta_fecha) + 1
-    p_meta = pago_para_liquidar_en(saldo, n_pagos, tasa, corte, cuota_fin, fin_rest, cargos_mes)
-    e_meta = proyectar(saldo, p_meta, tasa, corte, cuota_fin, fin_rest, cargos_mes)
+    p_meta = pago_para_liquidar_en(saldo, n_pagos, tasa, corte, planes, fin_rest, cargos_mes, pagado_mes1=pag1)
+    e_meta = proyectar(saldo, p_meta, tasa, corte, planes, fin_rest, cargos_mes, pagado_mes1=pag1)
     with cB:
         render_html(f"""
         <div style="padding-top:0.2rem;">
@@ -423,10 +433,17 @@ with st.container(border=True):
     st.button(f"Simular {fmt_q(p_meta)} en la gráfica", on_click=_usar_pago, args=(round(p_meta, 2),))
 
 fin_info = sit.get("cuotas_fin", [])
-if fin_info and fin_rest is None:
-    st.caption("Supuesto: la cuota de extrafinanciamiento ("
-               + ", ".join(f"plan {f['plan']} cuota #{f['cuota_num']} de {fmt_q(f['monto'])}" for f in fin_info)
-               + ") sigue mientras haya deuda. Si sabés el total de cuotas, ponelo en Configuración y la proyección se ajusta.")
+if fin_info:
+    partes = []
+    for f in fin_info:
+        if f.get("restantes") is not None:
+            partes.append(f"plan {f['plan']}: {fmt_q(f['monto'])}/mes, cuota #{f['cuota_num']} de {f['total']} "
+                          f"(quedan {f['restantes']})")
+        else:
+            partes.append(f"plan {f['plan']}: {fmt_q(f['monto'])}/mes, cuota #{f['cuota_num']} (total desconocido: "
+                          f"se asume que sigue)")
+    st.caption("Visacuotas incluidas en la proyección → " + " · ".join(partes)
+               + ". El total de cuotas por plan se configura en Configuración.")
 
 spacer(2.5)
 
