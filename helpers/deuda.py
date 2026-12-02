@@ -111,13 +111,15 @@ class Meta:
 
 
 def tabla_metas(saldo: float, tasa: float, corte: date, cuota_fin: float, cuotas_fin_rest: Optional[int],
-                cargos_mes: float, pago_actual: float, metas=(3, 4, 6, 9, 12)) -> List[Meta]:
-    ref = proyectar(saldo, pago_actual, tasa, corte, cuota_fin, cuotas_fin_rest, cargos_mes)
+                cargos_mes: float, pago_actual: float, metas=(3, 4, 6, 9, 12),
+                pagado_mes1: float = 0.0) -> List[Meta]:
+    kw = {"pagado_mes1": pagado_mes1}
+    ref = proyectar(saldo, pago_actual, tasa, corte, cuota_fin, cuotas_fin_rest, cargos_mes, **kw)
     out = []
     for n in metas:
-        p = pago_para_liquidar_en(saldo, n, tasa, corte, cuota_fin, cuotas_fin_rest, cargos_mes)
+        p = pago_para_liquidar_en(saldo, n, tasa, corte, cuota_fin, cuotas_fin_rest, cargos_mes, **kw)
         p = _redondear_arriba(p, 50)
-        e = proyectar(saldo, p, tasa, corte, cuota_fin, cuotas_fin_rest, cargos_mes)
+        e = proyectar(saldo, p, tasa, corte, cuota_fin, cuotas_fin_rest, cargos_mes, **kw)
         out.append(Meta(
             meses=e.meses, pago=p,
             ultimo_pago=pd.Timestamp(e.fecha_liquidacion) - pd.DateOffset(months=1),
