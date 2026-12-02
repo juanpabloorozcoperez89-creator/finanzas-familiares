@@ -125,9 +125,11 @@ with st.container(border=True):
             meta = st.number_input("Meta de ingresos mensual (Q)", value=_f("meta_ingresos_mes", 0.0), step=500.0, format="%.2f")
         with c2:
             umbral_def = st.number_input("Umbral hormiga default (Q)", value=_f("umbral_hormiga_default", 200.0), step=25.0)
-            fin_total = st.number_input("Total de cuotas del extrafinanciamiento FIN/CT",
-                                        value=int(_f("tc_fin_total_cuotas", 0)), min_value=0, step=1,
-                                        help="Mirá tu contrato (p. ej. 36 o 48). 0 = no sé; se asume que sigue mientras haya deuda.")
+            fin_planes = st.text_input("Visacuotas: total de cuotas por plan",
+                                       value=str(config.get("tc_fin_planes", "") or ""),
+                                       placeholder="000002:36, 000012:12",
+                                       help="plan:total_de_cuotas separados por coma. El número de plan es el del "
+                                            "estado de cuenta (FIN/CT 0013 000002 28 → plan 000002). Vacío = se asume que sigue.")
         with c3:
             tasa_ovr = st.number_input("Forzar tasa mensual (%)", value=_f("tasa_mensual_override", 0.0) * 100, step=0.05,
                                        format="%.2f", help="0 = usar la tasa real calculada de tus estados de cuenta.")
@@ -136,7 +138,7 @@ with st.container(border=True):
                 "pago_mensual_tarjeta": round(pago, 2),
                 "meta_ingresos_mes": round(meta, 2),
                 "umbral_hormiga_default": round(umbral_def, 2),
-                "tc_fin_total_cuotas": int(fin_total) if fin_total else "",
+                "tc_fin_planes": fin_planes.strip(),
                 "tasa_mensual_override": round(tasa_ovr / 100, 6) if tasa_ovr else "",
             })
             st.toast("Parámetros guardados.", icon="✅")
