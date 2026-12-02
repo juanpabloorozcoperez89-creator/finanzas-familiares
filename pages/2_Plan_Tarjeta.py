@@ -79,7 +79,9 @@ saldo, tasa, corte = sit["saldo"], sit["tasa"], sit["corte"]
 cuota_fin = sit["cuota_fin"]            # total de Visacuotas de este mes (para el "pago para no crecer")
 planes = sit["planes_fin"]              # [(monto, cuotas_restantes), ...] cada Visacuota con su propio fin
 fin_rest = None
-pag1 = sit.get("pagado_mes1", 0.0)       # ya pagado en el ciclo abierto (cuenta para el próximo corte)
+kw1 = sit.get("kw_mes1", {})             # lo ya pagado en el ciclo abierto + interés proyectado por el banco
+en_curso = sit.get("en_curso")
+saldo_hoy = sit.get("saldo_hoy", saldo)  # saldo de HOY (con los pagos del ciclo abierto)
 cargos_mes = sit["cargos_mes_proyectados"]
 equilibrio = pago_equilibrio(saldo, tasa, cuota_fin, cargos_mes)
 
@@ -97,11 +99,18 @@ def _usar_pago(p: float):
 # =====================================================================
 # 1. PANEL PRINCIPAL
 # =====================================================================
-prev = res.iloc[-2]["saldo_final"] if len(res) > 1 else res.iloc[-1]["saldo_inicial"]
-delta_mes = saldo - prev
+if en_curso:
+    # Hay pagos después del último corte → el número principal es el saldo de HOY
+    titulo_saldo = f"Saldo hoy · {fecha_larga(hoy_gt())} (con tus pagos ya aplicados)"
+    prev, delta_txt = saldo, f"vs. corte {fecha_larga(corte)}"
+else:
+    titulo_saldo = f"Deuda total · corte {fecha_larga(corte)}"
+    prev = res.iloc[-2]["saldo_final"] if len(res) > 1 else res.iloc[-1]["saldo_inicial"]
+    delta_txt = "vs. corte anterior"
+delta_mes = saldo_hoy - prev
 pico = sit["pico"]
-avance = max(0.0, min(1.0, (pico - saldo) / pico)) if pico else 0
-e_actual = proyectar(saldo, pago_cfg, tasa, corte, planes, fin_rest, cargos_mes, pagado_mes1=pag1)
+avance = max(0.0, min(1.0, (pico - saldo_hoy) / pico)) if pico else 0
+e_actual = proyectar(saldo, pago_cfg, tasa, corte, planes, fin_rest, cargos_mes, **kw1)
 ultimo_pago_txt = (mes_corto(pd.Timestamp(e_actual.fecha_liquidacion) - pd.DateOffset(months=1))
                    if e_actual.liquidado else "nunca")
 pmin = sit.get("pago_minimo")
@@ -119,13 +128,13 @@ render_html(f"""
   <div style="display:flex;flex-wrap:wrap;gap:1.5rem;justify-content:space-between;align-items:flex-end;padding:1.8rem 1.8rem 1.4rem;
               background:radial-gradient(circle at 100% 0%,rgba(10,110,78,0.35),transparent 55%);">
     <div>
-      <div class="fx-lbl" style="opacity:0.6;">Deuda total · corte {fecha_larga(corte)}</div>
-      <div class="fx-num" style="font-size:clamp(2.4rem,7vw,3.6rem);font-weight:500;line-height:1.05;margin-top:0.4rem;color:#fff;">{fmt_q(saldo)}</div>
+      <div class="fx-lbl" style="opacity:0.6;">{titulo_saldo}</div>
+      <div class="fx-num" style="font-size:clamp(2.4rem,7vw,3.6rem);font-weight:500;line-height:1.05;margin-top:0.4rem;color:#fff;">{fmt_q(saldo_hoy)}</div>
       <div style="margin-top:0.5rem;font-size:0.9rem;">
         <span class="fx-num {'fx-down' if delta_mes < 0 else 'fx-up'}">{'▼' if delta_mes < 0 else '▲'} {fmt_q(abs(delta_mes))}</span>
-        <span style="opacity:0.6;"> vs. corte anterior</span>
+        <span style="opacity:0.6;"> {delta_txt}</span>
         <span style="opacity:0.35;margin:0 0.5rem;">|</span>
-        <span class="fx-num fx-down">▼ {fmt_q(pico - saldo)}</span><span style="opacity:0.6;"> desde el máximo ({fmt_q_short(pico)})</span>
+        <span class="fx-num fx-down">▼ {fmt_q(pico - saldo_hoy)}</span><span style="opacity:0.6;"> desde el máximo ({fmt_q_short(pico)})</span>
       </div>
     </div>
     <div style="text-align:right;min-width:200px;margin-left:auto;">
@@ -141,8 +150,12 @@ render_html(f"""
       <div style="width:{avance * 100:.1f}%;height:100%;background:linear-gradient(90deg,#0A6E4E,#5FD3A5);border-radius:100px;"></div></div>
   </div>
   <div class="fx-grid">
-    {_cell("Tasa mensual", f"{tasa:.2%}", f"≈ {tasa_anual_efectiva(tasa):.0%} anual efectiva")}
-    {_cell("Interés del mes", fmt_q(saldo * tasa), "lo que cuesta deber hoy", "fx-up")}
+    {_cell("Tasa del banco", f"{sit['tasa_diaria']:.4%} diaria" if sit.get("tasa_diaria") else f"{tasa:.2%}",
+          f"≈ {tasa:.2%} al mes · {sit['tasa_diaria'] * 365:.0%} anual con IVA" if sit.get("tasa_diaria")
+          else f"≈ {tasa_anual_efectiva(tasa):.0%} anual efectiva")}
+    {_cell("Interés del mes", fmt_q(en_curso["interes_estimado"] if en_curso else saldo * tasa),
+          ("forzado a mano" if en_curso and en_curso.get("interes_forzado") else
+           "modelo diario calibrado" if sit.get("tasa_diaria") else "estimado"), "fx-up")}
     {_cell("Pago para no crecer", fmt_q(equilibrio), "interés + cuota FIN + cargos")}
     {_cell("Pago mínimo del banco", fmt_q(pmin), f"vence {fpago}")}
     {_cell("Disponible", fmt_q(sit.get('disponible')), f"límite {fmt_q_short(sit.get('limite'))}")}
@@ -155,12 +168,31 @@ if (sit.get("saldo_mora") or 0) > 0:
     alert("danger", f"Tenés {fmt_q(sit['saldo_mora'])} en mora",
           f"Pagalo antes del {fpago}. Si no, el banco cobra interés moratorio y Q168 de gestión de cobro.")
 
-if sit.get("en_curso"):
-    ec_ = sit["en_curso"]
+if en_curso:
     spacer(0.8)
-    alert("ok", f"Ciclo en curso (corte {fecha_larga(ec_['corte'])}): ya pagaste {fmt_q(ec_['pagado'])}",
-          f"Saldo hoy en el banco: <b>{fmt_q(ec_['saldo_hoy'])}</b>. Ese pago ya está incluido en la proyección "
-          f"del próximo corte; el interés y las Visacuotas se suman el día del corte.")
+    prec = sit.get("precision")
+    err_tip = float(prec.tail(6)["error"].abs().mean()) if prec is not None and not prec.empty else None
+    origen = ("forzado a mano" if en_curso.get("interes_forzado") else
+              f"modelo calibrado con tus cortes, error típico ±{fmt_q(err_tip)}" if err_tip is not None else "estimado")
+    est_txt = (f"Próximo corte ({fecha_larga(en_curso['corte'])}) estimado en <b>{fmt_q(en_curso.get('corte_estimado'))}</b> = "
+               f"saldo de hoy + interés <b>{fmt_q(en_curso.get('interes_estimado'))}</b> ({origen}) + Visacuotas {fmt_q(cuota_fin)}"
+               f"{' − lo que falte pagar antes del corte' if en_curso['pagado'] < pago_cfg else ''}. "
+               f"El 11 importás el estado real y esta cifra se reemplaza sola.")
+    alert("ok", f"Este ciclo ya pagaste {fmt_q(en_curso['pagado'])} · saldo hoy {fmt_q(en_curso['saldo_hoy'])}", est_txt)
+    with st.expander("Forzar el interés de este corte (opcional, normalmente no hace falta)"):
+        st.caption("Solo si ya sabés el interés exacto del corte. Se aplica únicamente a este corte; "
+                   "dejalo en 0 para usar el modelo calibrado.")
+        cI, cB = st.columns([2, 1])
+        with cI:
+            int_forzado = st.number_input("Interés del corte (Q)", min_value=0.0, step=10.0, format="%.2f",
+                                          value=float(en_curso.get("interes_estimado") if en_curso.get("interes_forzado") else 0.0))
+        with cB:
+            st.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+            if st.button("Guardar", width="stretch"):
+                upsert_config({"tc_interes_forzado": round(int_forzado, 2) if int_forzado else "",
+                               "tc_interes_forzado_corte": en_curso["corte"].isoformat() if int_forzado else ""})
+                st.toast("Listo.", icon="✅")
+                st.rerun()
 
 spacer(2.5)
 
@@ -184,8 +216,39 @@ with st.container(border=True):
             format_func=lambda n: mes_corto(pd.Timestamp(corte) + pd.DateOffset(months=n - 1)),
         )
 
+    # ---- Fechas reales de pago: día habitual + pagos programados con fecha exacta ----
+    with st.expander(f"📅 Tus fechas de pago · día {sit.get('dia_pago', 30)} de cada mes"
+                     f"{' + ' + str(len(sit.get('pagos_programados') or [])) + ' programados' if sit.get('pagos_programados') else ''}",
+                     expanded=False):
+        st.caption("El banco cobra interés sobre el saldo de **cada día**: pagar el 15 cuesta distinto que pagar el 30. "
+                   "Los pagos programados reemplazan al pago mensual en el ciclo (11 → 11) en que caen.")
+        cD, cP = st.columns([1, 2])
+        with cD:
+            dia_in = st.number_input("Día habitual de pago", min_value=1, max_value=31, step=1,
+                                     value=int(sit.get("dia_pago", 30)))
+        with cP:
+            prog_df = pd.DataFrame(sit.get("pagos_programados") or [], columns=["fecha", "monto"])
+            if prog_df.empty:
+                prog_df = pd.DataFrame({"fecha": pd.Series(dtype="datetime64[ns]"), "monto": pd.Series(dtype="float")})
+            else:
+                prog_df["fecha"] = pd.to_datetime(prog_df["fecha"])
+            prog_ed = st.data_editor(
+                prog_df, num_rows="dynamic", width="stretch", hide_index=True, key="prog_ed",
+                column_config={"fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
+                               "monto": st.column_config.NumberColumn("Monto (Q)", min_value=0.0, step=100.0, format="%.2f")},
+            )
+        prog_vivos = [(pd.Timestamp(r_["fecha"]).date(), float(r_["monto"])) for _, r_ in prog_ed.dropna().iterrows()
+                      if float(r_["monto"]) > 0]
+        if st.button("Guardar fechas de pago"):
+            upsert_config({"tc_dia_pago": int(dia_in),
+                           "tc_pagos_programados": ", ".join(f"{d.isoformat()}:{m:.2f}" for d, m in sorted(prog_vivos))})
+            st.toast("Fechas de pago guardadas.", icon="✅")
+            st.rerun()
+    kw1 = {**kw1, "dia_pago": int(dia_in),
+           "pagos_programados": [p_ for p_ in sorted(prog_vivos) if p_[0] > hoy_gt()]}
+
     e_sim = proyectar(saldo, pago_sim, tasa, corte, planes, fin_rest, cargos_mes,
-                      pagos_extra={mes_extra: extra} if extra else None, pagado_mes1=pag1)
+                      pagos_extra={mes_extra: extra} if extra else None, **kw1)
     tl = linea_tiempo(res, e_sim)
 
     if pago_sim <= equilibrio:
@@ -198,8 +261,11 @@ with st.container(border=True):
 
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.58, 0.42], vertical_spacing=0.07)
     # --- saldo real
+    x_hoy = pd.Timestamp(hoy_gt())
+    xr = [x0] + list(real["corte"]) + ([x_hoy] if en_curso else [])
+    yr = [real.iloc[0]["saldo_inicial"]] + list(real["saldo_final"]) + ([saldo_hoy] if en_curso else [])
     fig.add_trace(go.Scatter(
-        x=[x0] + list(real["corte"]), y=[real.iloc[0]["saldo_inicial"]] + list(real["saldo_final"]),
+        x=xr, y=yr,
         name="Saldo real", mode="lines+markers", line=dict(color=COLORS["ink"], width=3),
         marker=dict(size=7, color=COLORS["ink"], line=dict(width=2, color="white")),
         fill="tozeroy", fillcolor="rgba(15,31,28,0.05)",
@@ -208,7 +274,7 @@ with st.container(border=True):
     # --- saldo proyectado
     if not proy.empty:
         fig.add_trace(go.Scatter(
-            x=[real.iloc[-1]["corte"]] + list(proy["corte"]), y=[saldo] + list(proy["saldo_final"]),
+            x=[xr[-1]] + list(proy["corte"]), y=[yr[-1]] + list(proy["saldo_final"]),
             name="Proyección", mode="lines+markers", line=dict(color=COLORS["accent"], width=3, dash="dot"),
             marker=dict(size=7, color="white", line=dict(width=2, color=COLORS["accent"])),
             fill="tozeroy", fillcolor="rgba(10,110,78,0.06)",
@@ -226,8 +292,8 @@ with st.container(border=True):
         fig.add_hline(y=sit["limite"], line_dash="dash", line_color=COLORS["danger"], line_width=1, opacity=0.5,
                       annotation_text=f"Límite {fmt_q_short(sit['limite'])}", annotation_position="top right",
                       annotation_font=dict(size=10, color=COLORS["danger"]), row=1, col=1)
-    fig.add_vline(x=real.iloc[-1]["corte"], line_color=COLORS["ink_mute"], line_width=1, line_dash="dot")
-    fig.add_annotation(x=real.iloc[-1]["corte"], y=1.0, yref="paper", text="HOY", showarrow=False,
+    fig.add_vline(x=xr[-1], line_color=COLORS["ink_mute"], line_width=1, line_dash="dot")
+    fig.add_annotation(x=xr[-1], y=1.0, yref="paper", text="HOY", showarrow=False,
                        font=dict(family="Geist Mono", size=10, color=COLORS["ink_mute"]), yshift=10)
 
     todos = [x0] + list(tl["corte"])
@@ -340,8 +406,9 @@ with st.expander("📋 Tabla mes a mes: pago, capital, interés y saldo (real + 
                      f'<div style="width:44px;height:6px;background:#F0EEE7;border-radius:4px;overflow:hidden;">'
                      f'<div style="width:{w:.0f}%;height:100%;background:{col};"></div></div>'
                      f'<span style="min-width:2.6rem;color:{col if pc < 0.5 else "inherit"};">{pc:.0%}</span></div>')
+        es_curso = bool(en_curso) and f["tipo"] == "proyectado" and f["corte"].date() == en_curso["corte"]
         badge = ('<span style="font-size:0.6rem;background:#EEF4F1;color:var(--accent);padding:0.1rem 0.4rem;'
-                 'border-radius:4px;margin-left:0.4rem;">PROY</span>') if f["tipo"] == "proyectado" else ""
+                 f'border-radius:4px;margin-left:0.4rem;">{"EN CURSO" if es_curso else "PROY"}</span>') if f["tipo"] == "proyectado" else ""
         cap_color = COLORS["danger"] if f["capital"] < 0 else COLORS["accent"]
         filas += (f'<tr class="{cls}"><td>{mes_corto(f["corte"])}{badge}</td>'
                   f'<td><b>{fmt_q(f["pago"])}</b></td>'
@@ -391,7 +458,7 @@ render_html(f"""
   </div>
 </div>""")
 
-metas = tabla_metas(saldo, tasa, corte, planes, fin_rest, cargos_mes, pago_cfg, pagado_mes1=pag1)
+metas = tabla_metas(saldo, tasa, corte, planes, fin_rest, cargos_mes, pago_cfg, **kw1)
 cols = st.columns(len(metas))
 for col, m in zip(cols, metas):
     with col:
@@ -420,8 +487,8 @@ with st.container(border=True):
         opciones = [pd.Timestamp(corte) + pd.DateOffset(months=n) for n in range(0, 24)]
         meta_fecha = st.selectbox("Quiero hacer mi último pago en…", opciones, index=5, format_func=mes_corto)
     n_pagos = opciones.index(meta_fecha) + 1
-    p_meta = pago_para_liquidar_en(saldo, n_pagos, tasa, corte, planes, fin_rest, cargos_mes, pagado_mes1=pag1)
-    e_meta = proyectar(saldo, p_meta, tasa, corte, planes, fin_rest, cargos_mes, pagado_mes1=pag1)
+    p_meta = pago_para_liquidar_en(saldo, n_pagos, tasa, corte, planes, fin_rest, cargos_mes, **kw1)
+    e_meta = proyectar(saldo, p_meta, tasa, corte, planes, fin_rest, cargos_mes, **kw1)
     with cB:
         render_html(f"""
         <div style="padding-top:0.2rem;">
@@ -456,6 +523,21 @@ section("Seguimiento", "Plan de cuotas y diagnóstico")
 with st.expander("🩺 Diagnóstico: por qué la deuda no bajó más rápido"):
     for kind, titulo, detalle in hallazgos(sit):
         alert(kind, titulo, detalle)
+
+prec = sit.get("precision")
+if prec is not None and not prec.empty:
+    with st.expander("🎯 Precisión del cálculo de intereses (modelo vs. lo que cobró el banco)"):
+        st.caption(f"Tasa calibrada: {sit['tasa_diaria']:.5%} diario (mediana de los últimos 6 cortes) sobre el saldo de cada día. "
+                   "Cada mes que importás, se recalibra sola.")
+        filas_p = ""
+        for _, r_ in prec.iterrows():
+            col = COLORS["accent"] if abs(r_["error"]) <= 25 else COLORS["warn"]
+            filas_p += (f'<tr><td>{fecha_larga(r_["corte"])}</td><td>{fmt_q(r_["saldo_promedio"])}</td>'
+                        f'<td>{fmt_q(r_["interes_real"])}</td><td>{fmt_q(r_["interes_modelo"])}</td>'
+                        f'<td style="color:{col};">{fmt_q(r_["error"])} ({r_["error_pct"]:+.1%})</td></tr>')
+        render_html(f"""<div style="overflow-x:auto;"><table class="fx-table"><thead><tr>
+          <th>Corte</th><th>Saldo promedio diario</th><th>Interés real</th><th>Modelo</th><th>Diferencia</th>
+          </tr></thead><tbody>{filas_p}</tbody></table></div>""")
 
 saldo_inicial_plan = float(config.get("saldo_inicial_tarjeta", 0) or 0)
 info = calcular_saldo_actual_tarjeta(plan, saldo_inicial_plan)
